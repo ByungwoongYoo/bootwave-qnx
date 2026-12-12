@@ -13,7 +13,8 @@ import subprocess
 
 ROOT=Path(__file__).resolve().parent
 q=runpy.run_path(str(ROOT/'bootwave.py'))
-base=json.loads((ROOT/'example.json').read_text(encoding='utf-8'))
+DATA=ROOT if (ROOT/'example.json').is_file() else ROOT.parent
+base=json.loads((DATA/'example.json').read_text(encoding='utf-8'))
 
 
 def replay(config, actual=None):
@@ -26,7 +27,7 @@ def check_configuration_drift():
     updated['services'][2]['readiness']['value'] = '/dev/screen-v2'
     regenerated = q['generate'](updated)
     assert '/dev/screen-v2 5.0' in regenerated['bootwave.slm.xml']
-    old_handwritten_xml = (ROOT/'manual_reference.slm.xml').read_text(encoding='utf-8')
+    old_handwritten_xml = (DATA/'manual_reference.slm.xml').read_text(encoding='utf-8')
     updated_handwritten_xml = old_handwritten_xml.replace('/dev/screen 5.0', '/dev/screen-v2 5.0', 1)
     updated_manual = q['replay_generated'](
         updated, updated_handwritten_xml, regenerated['bootwave.build'], regenerated['bootwave-ready.sh'])
@@ -62,16 +63,74 @@ def check_configuration_drift():
             'scope': 'Synthetic host configuration change; no human timing or target runtime measured'}
 
 
+def check_host_contract(outputs):
+    """Exercise the sample files, malformed output and the inclusive deadline."""
+    checks = []
+
+    def rejects(label, message, function, *args):
+        try:
+            function(*args)
+        except ValueError as error:
+            assert message in str(error), (label, error)
+            checks.append(label)
+        else:
+            raise AssertionError('Accepted ' + label)
+
+    files = q['check_files'](DATA/'example_output', outputs)
+    assert files == outputs
+    changed = copy.deepcopy(base)
+    changed['services'][2]['readiness']['value'] = '/dev/screen-v2'
+    rejects('stale_directory', 'DRIFT  bootwave.slm.xml:', q['check_files'],
+            DATA/'example_output', q['generate'](changed))
+    changed['services'][2]['readiness']['value'] = '/dev/ram0'
+    rejects('shared_path', 'Duplicate readiness path', q['generate'], changed)
+    changed['services'][2]['readiness']['value'] = '/dev/./ram0'
+    rejects('path_alias', 'canonical readiness path', q['generate'], changed)
+    duplicate = copy.deepcopy(base)
+    serial, storage = duplicate['services'][:2]
+    for field in ('executable', 'args', 'launch_mode'):
+        storage[field] = serial[field]
+    rejects('duplicate_bsp_command', 'Ambiguous BSP command: serial and storage', q['validate'], duplicate)
+    storage['args'] = ['-F', '2']
+    assert replay(duplicate)['total_ready_s'] == 1.52
+
+    xml, build, helper = (files[k] for k in ('bootwave.slm.xml', 'bootwave.build', 'bootwave-ready.sh'))
+    for label, old, new, expected in (
+        ('dependency_state', 'state="session"', 'state="stateless"', 'session dependency'),
+        ('duplicate_command', '<SLM:command>', '<SLM:command>/old</SLM:command><SLM:command>', 'duplicate'),
+        ('helper_timeout', '100:6000', '100:5001', 'polltime'),
+        ('helper_interval', '100:6000', '200:6000', 'polltime'),
+    ):
+        rejects(label, expected, q['replay_generated'], base, xml.replace(old, new, 1), build, helper)
+    rejects('trailing_launch', 'after SLM launch', q['replay_generated'], base, xml,
+            build.replace(' &\n}', ' &\n    /sbin/screen\n}'), helper)
+
+    case = copy.deepcopy(base)
+    for service, elapsed in zip(case['services'], (.1, .1, 0.)):
+        service['launch_return_s'] = elapsed
+    case['services'][1]['timeout_s'] = .7
+    actions = ['launch:serial', 'launch:storage', 'launch:screen', 'wait:storage']
+    for delay, success in ((.799999, True), (.8, True), (.800001, False)):
+        observation = {'storage': {'ready_after_s': delay}}
+        result = replay(case, observation)
+        manual = q['replay_manual'](case, actions, observation)
+        assert ('storage' in manual['ready_s']) == success
+        assert ('logger' in result['starts_s']) == success
+        assert (result['service_ready_s']['storage'] is not None) == success
+    return {'rejected': checks, 'storage_deadline': ['early: ready', 'equal: ready', 'late: blocked']}
+
+
 def main():
+    if not __debug__:
+        raise SystemExit('Verification requires Python assertions. Omit -O and -OO.')
     parser=argparse.ArgumentParser();parser.add_argument('--host-shell');parser.add_argument('--scratch',type=Path);parser.add_argument('--receipt',type=Path)
     args=parser.parse_args();outputs=q['generate'](base);normal=replay(base)
     assert '/sbin/screen\n' in outputs['bootwave.build'] and 'screen &' not in outputs['bootwave.build']
     assert '\n    if ' not in outputs['bootwave.build'] and '-f ' not in outputs['bootwave.build']
     assert normal['total_ready_s']==1.52 and abs(normal['first_useful_ready_s']-1.14)<1e-9
-    for name,text in outputs.items():
-        assert (ROOT/'example_output'/name).read_bytes()==text.encode('utf-8'), 'Regenerate stale output: '+name
+    host_contract = check_host_contract(outputs)
     manual=q['replay_manual'](base,base['manual_actions'])
-    hand_slm=q['replay_generated'](base,(ROOT/'manual_reference.slm.xml').read_text(),outputs['bootwave.build'],outputs['bootwave-ready.sh'])
+    hand_slm=q['replay_generated'](base,(DATA/'manual_reference.slm.xml').read_text(),outputs['bootwave.build'],outputs['bootwave-ready.sh'])
     assert math.isclose(manual['total_ready_s'],normal['total_ready_s'])
     assert math.isclose(manual['first_useful_ready_s'],normal['first_useful_ready_s'])
     assert hand_slm['service_ready_s']==normal['service_ready_s']
@@ -170,13 +229,15 @@ def main():
         r=subprocess.run([args.host_shell,str(helper)],capture_output=True,timeout=10);assert r.returncode==64
         host_shell={'status':'PASS','cases':'present=0, absent despite stub success=1, stub error despite present=1, invalid arity=64','scope':'Actual host POSIX shell; waitfor substituted by controlled exit-status stub. No QNX binary run.'}
     result={'status':'PASS','scope':'Host structural and deterministic output replay; not mkifs or QNX/SLM runtime validation',
+            'host_contract':host_contract,
             'configuration_drift':configuration_drift,
             'rejection_cases':rejected,'random_DAGs':100,'output_bytes_match':True,
             'XML_order_regressions':{'random_permutations_per_case':100,'explicit_reverse_per_case':1,'cases':[x[0] for x in permutation_cases],'total_permutations':707,'invariant_fields':list(invariant_fields)},
             'normal_comparison':{'BootWave':{'total_s':normal['total_ready_s'],'first_useful_s':normal['first_useful_ready_s']},'well_tuned_manual':{'total_s':manual['total_ready_s'],'first_useful_s':manual['first_useful_ready_s']},'handwritten_SLM':{'total_s':hand_slm['total_ready_s'],'first_useful_s':hand_slm['first_useful_ready_s']}},
             'time_inversion':{'BootWave_total_s':4.,'BootWave_first_useful_s':1.2,'well_tuned_manual_total_s':4.,'old_blocking_order_total_s':5.},
             'failure_tests':'Missing path blocks dependent logger but splash progresses; early command failure blocks logger; managed command failure blocks client',
-            'host_shell':host_shell,'source_sha256':{n:hashlib.sha256((ROOT/n).read_bytes()).hexdigest() for n in ['bootwave.py','verify.py','example.json','manual_reference.slm.xml']}}
+            'host_shell':host_shell,'source_sha256':{n:hashlib.sha256((folder/n).read_bytes()).hexdigest()
+                for folder, n in [(ROOT, 'bootwave.py'), (ROOT, 'verify.py'), (DATA, 'example.json'), (DATA, 'manual_reference.slm.xml')]}}
     if args.receipt:args.receipt.write_text(json.dumps(result,indent=2)+'\n',encoding='utf-8')
     print(json.dumps(result,indent=2))
 

@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import re
 import shlex
+import sys
 import xml.etree.ElementTree as ET
 from xml.parsers import expat
 
@@ -30,6 +31,8 @@ def validate(config):
     if not 1 <= len(services) <= 100: raise ValueError('Provide 1 to 100 services')
     by_id = {s['id']: s for s in services}
     if len(by_id) != len(services): raise ValueError('Duplicate service ID')
+    path_owners = {}
+    bsp_commands = {}
     for s in services:
         if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', s['id']) or s['id'].startswith('bw_'):
             raise ValueError('Invalid or reserved service ID')
@@ -48,6 +51,10 @@ def validate(config):
         if s['phase'] == 'bsp':
             if deps: raise ValueError('BSP subset supports independent launches only; put gated work under SLM')
             if s['launch_mode'] not in ('background', 'self_daemon'): raise ValueError('BSP launch mode required')
+            command = (s['executable'], *s['args'])
+            if command in bsp_commands:
+                raise ValueError(f"Ambiguous BSP command: {bsp_commands[command]} and {s['id']}")
+            bsp_commands[command] = s['id']
         elif s['phase'] == 'slm':
             if s['launch_mode'] != 'foreground': raise ValueError('SLM-managed processes must stay foreground')
         else: raise ValueError('phase must be bsp or slm')
@@ -56,6 +63,12 @@ def validate(config):
         ready = s['readiness']
         if ready['kind'] == 'path':
             if not PATH.fullmatch(ready['value']): raise ValueError('Absolute readiness path required')
+            path = ready['value']
+            if any(part in ('', '.', '..') for part in path[1:].split('/')):
+                raise ValueError('Use a canonical readiness path: ' + path)
+            if path in path_owners:
+                raise ValueError(f"Duplicate readiness path {path}: {path_owners[path]} and {s['id']}")
+            path_owners[path] = s['id']
             if s.get('network_interface'): raise ValueError('A network interface is not a device pathname')
         elif ready['kind'] == 'exits':
             if s['phase'] != 'slm' or ready.get('value') != 0: raise ValueError('Only SLM expected exit 0 supported')
@@ -138,9 +151,19 @@ def parse_slm(text):
         name = c['attrs']['name']
         if name in out: raise ValueError('Duplicate generated component')
         fields = {x['tag']: x for x in c['children'] if x['tag'] != 'SLM:depend'}
+        deps = [x for x in c['children'] if x['tag'] == 'SLM:depend']
+        if len(fields) + len(deps) != len(c['children']) or set(fields) != {
+            'SLM:command', 'SLM:args', 'SLM:repair', 'SLM:waitfor'
+        }:
+            raise ValueError('Missing, duplicate or unsupported XML field in ' + name)
+        if any(x['attrs'] != {'state': 'session'} for x in deps):
+            raise ValueError('Expected a session dependency in ' + name)
+        if any(x['children'] for x in c['children']):
+            raise ValueError('Unexpected nested XML field in ' + name)
         out[name] = {'command': fields['SLM:command']['text'].strip(),
                      'args': shlex.split(fields['SLM:args']['text']),
-                     'dependencies': [x['text'].strip() for x in c['children'] if x['tag'] == 'SLM:depend'],
+                     'dependencies': [x['text'].strip() for x in deps],
+                     'polltime': fields['SLM:waitfor']['attrs'].get('polltime'),
                      'wait': fields['SLM:waitfor']['attrs']['wait'],
                      'expected_exit': fields['SLM:waitfor']['text'].strip(),
                      'timeout_s': float(fields['SLM:waitfor']['attrs'].get('polltime','100:50000').split(':')[1])/1000,
@@ -148,6 +171,11 @@ def parse_slm(text):
     for c in out.values():
         if any(d not in out for d in c['dependencies']): raise ValueError('Missing XML prerequisite')
     return out
+
+
+def within_deadline(due, deadline):
+    # A decimal tie can differ by a few floating-point units after addition.
+    return due <= deadline or math.isclose(due, deadline, rel_tol=0., abs_tol=1e-12)
 
 
 def replay_generated(config, xml, fragment, helper, actual=None):
@@ -171,6 +199,9 @@ def replay_generated(config, xml, fragment, helper, actual=None):
                 raise ValueError('Bad emitted path gate')
             if c['timeout_s']<=timeout:
                 raise ValueError('SLM exit wait must allow the complete helper timeout')
+            # The separate handwritten reference omits polltime.
+            if c['polltime'] not in (None, '100:' + str(math.ceil((timeout+1)*1000))):
+                raise ValueError('Changed path gate polltime')
         else:
             source=services[name]
             expected_deps=[ready_id(services[d]) for d in source['requires']]
@@ -179,7 +210,7 @@ def replay_generated(config, xml, fragment, helper, actual=None):
             expected_wait='exits' if source['readiness']['kind']=='exits' else 'none'
             if c['wait']!=expected_wait:
                 raise ValueError('Emitted wait condition does not match declared readiness')
-            if expected_wait=='exits' and c['timeout_s']!=math.ceil(source['timeout_s']*1000)/1000:
+            if expected_wait=='exits' and c['polltime']!='100:' + str(math.ceil(source['timeout_s']*1000)):
                 raise ValueError('Emitted exit wait timeout does not match declared timeout')
         if c['dependencies']!=expected_deps or c['repair']!='stop': raise ValueError('Emitted dependency/repair contract mismatch')
         if c['wait']=='exits' and c['expected_exit']!='0': raise ValueError('Readiness gate must require successful exit 0')
@@ -189,10 +220,11 @@ def replay_generated(config, xml, fragment, helper, actual=None):
     for line in fragment.splitlines():
         line=line.strip()
         if not line or line.startswith('#') or line.startswith('[+script]') or line=='}':continue
+        if saw_slm:raise ValueError('Unexpected command after SLM launch')
         bare=line[:-2] if line.endswith(' &') else line
         if bare==f"{rt['slm']} -r stop {rt['slm_config']}":
             if not line.endswith(' &'):raise ValueError('SLM must not block remaining boot script')
-            saw_slm=True;break
+            saw_slm=True;continue
         if bare not in expected_bsp:raise ValueError('Unknown emitted BSP command')
         s=expected_bsp.pop(bare);starts[s['id']]=now
         if (s['launch_mode']=='background')!=line.endswith(' &'):raise ValueError('Wrong BSP launch mode')
@@ -218,8 +250,9 @@ def replay_generated(config, xml, fragment, helper, actual=None):
                 s=services[n[len('bw_ready_'):]]
                 due=starts[s['id']]+setting(s,'ready_after_s',s['ready_after_s']);timeout=float(c['args'][2])
                 missing=setting(s,'missing_path',False) or setting(s,'command_failure',False)
-                ok=not missing and due<=now+timeout
-                heapq.heappush(events,(max(now,due) if ok else now+timeout,0 if not ok else 1,n,ok))
+                deadline=now+timeout
+                ok=not missing and within_deadline(due,deadline)
+                heapq.heappush(events,(min(max(now,due),deadline) if ok else deadline,0 if not ok else 1,n,ok))
             else:
                 s=services[n]
                 starts[n]=now
@@ -265,8 +298,9 @@ def replay_manual(config,actions,actual=None):
             if n in failed:continue
             if n not in starts:raise ValueError('Manual wait before launch')
             end=starts[n]+obs.get('ready_after_s',s['ready_after_s'])
-            if obs.get('missing_path') or end>now+s['timeout_s']:now+=s['timeout_s'];failed.add(n)
-            else:now=max(now,end);ready[n]=now
+            deadline=now+s['timeout_s']
+            if obs.get('missing_path') or not within_deadline(end,deadline):now=deadline;failed.add(n)
+            else:now=min(max(now,end),deadline);ready[n]=now
         else:raise ValueError('Unknown manual action')
     return {'scope':'Declared manual blocking-order model, not a target measurement','total_ready_s':max(ready.values()) if len(ready)==len(services) else None,
             'first_useful_ready_s':ready.get(config['first_useful_application']),'starts_s':starts,'ready_s':ready}
@@ -282,8 +316,87 @@ def generate(config):
     return {'bootwave.slm.xml':xml,'bootwave.build':fragment,'bootwave-ready.sh':helper,'plan.json':json.dumps(plan,indent=2)+'\n'}
 
 
-if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('config',type=Path);p.add_argument('--output',type=Path,required=True);args=p.parse_args()
-    config=json.loads(args.config.read_text(encoding='utf-8'));outputs=generate(config);args.output.mkdir(parents=True,exist_ok=True)
-    for name,text in outputs.items():(args.output/name).write_text(text,encoding='utf-8',newline='\n')
-    print(outputs['plan.json'])
+def check_files(directory, expected):
+    """Read-only byte comparison. Report the first differing file and line."""
+    checked = {}
+    for name, text in expected.items():
+        actual = (directory / name).read_bytes()
+        wanted = text.encode('utf-8')
+        if actual != wanted:
+            before = wanted.splitlines(keepends=True)
+            after = actual.splitlines(keepends=True)
+            index = next((i for i, pair in enumerate(zip(before, after))
+                          if pair[0] != pair[1]), min(len(before), len(after)))
+            def describe(lines):
+                if index >= len(lines):
+                    return '<end of file>'
+                line = lines[index].decode('utf-8', errors='replace').strip()
+                return line.removeprefix('<SLM:args>').removesuffix('</SLM:args>')
+            a, b = describe(before), describe(after)
+            if a == b:
+                a, b = repr(before[index:index+1]), repr(after[index:index+1])
+            raise ValueError(f'DRIFT  {name}:{index+1}\nexpected  {a}\nfound     {b}')
+        checked[name] = actual.decode('utf-8')
+    return checked
+
+
+def report_replay(config, files, missing):
+    services = validate(config)
+    fault = {missing: {'missing_path': True}} if missing else {}
+    replay = replay_generated(config, files['bootwave.slm.xml'], files['bootwave.build'],
+                              files['bootwave-ready.sh'], fault)
+    print('HOST REPLAY  |  simulated time')
+    width = max(11, max(map(len, services)) + 2)
+    for name, service in services.items():
+        ready = replay['service_ready_s'][name]
+        state = replay['component_states'][ready_id(service)]
+        if ready is not None:
+            detail = f'READY {ready:.2f} s'
+        elif state == 'blocked':
+            unmet = [d for d in service['requires'] if replay['service_ready_s'][d] is None]
+            detail = 'BLOCKED by ' + ', '.join(unmet)
+        elif name == missing:
+            detail = 'MISSING ' + service['readiness']['value']
+        else:
+            detail = state.upper()
+        print(f'{name:<{width}}{detail}')
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('config', type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--output', type=Path, metavar='DIR', help='write the four generated files')
+    mode.add_argument('--check', type=Path, metavar='DIR', help='compare all four files byte for byte without writing')
+    parser.add_argument('--missing-path', metavar='SERVICE', help='simulate a missing readiness path on the host')
+    args = parser.parse_args(argv)
+    if args.output is not None and args.missing_path is not None:
+        parser.error('--missing-path is read-only. Use it alone or with --check.')
+    if args.output is None and args.check is None and args.missing_path is None:
+        parser.error('choose --output, --check or --missing-path')
+    try:
+        config = json.loads(args.config.read_text(encoding='utf-8-sig'))
+        services = validate(config)
+        if args.missing_path is not None:
+            target = services.get(args.missing_path)
+            if not target or target['readiness']['kind'] != 'path':
+                parser.error('--missing-path requires a service ID with path readiness')
+        files = generate(config)
+        if args.output is not None:
+            args.output.mkdir(parents=True, exist_ok=True)
+            for name, text in files.items():
+                (args.output/name).write_text(text, encoding='utf-8', newline='\n')
+            print(files['plan.json'])
+        else:
+            if args.check is not None:
+                files = check_files(args.check, files)
+                print(f'PASS  {len(files)} files match {args.config.name}')
+            report_replay(config, files, args.missing_path)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
